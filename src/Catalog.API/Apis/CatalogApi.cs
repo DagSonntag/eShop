@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
 using System.Net.Http;
+using eShop.Catalog.API.Services;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Mvc;
@@ -412,15 +413,20 @@ public static class CatalogApi
             });
         }
 
+        if (!SafeOutboundHttp.IsAllowedUrl(request.SourceUrl))
+        {
+            return TypedResults.BadRequest<ProblemDetails>(new()
+            {
+                Detail = "SourceUrl must be an absolute http or https URL without credentials."
+            });
+        }
+
         // Fetch feeds/pictures with default TLS certificate validation enabled
         // (OS trust store, hostname, expiry, and revocation checks). To onboard a
         // feed served over self-signed TLS, add its CA to the host trust store
         // instead of disabling validation for all targets.
-        using var handler = new HttpClientHandler
-        {
-            AllowAutoRedirect = true
-        };
-        using var http = new HttpClient(handler);
+        // The client blocks internal addresses at connect time and does not follow redirects (SSRF).
+        using var http = SafeOutboundHttp.CreateClient();
 
         // Strip any userinfo (user:pass@host) before logging so partner-feed
         // credentials embedded in SourceUrl are never written to the log sink.
@@ -429,7 +435,18 @@ public static class CatalogApi
             : "<invalid url>";
         services.Logger.LogInformation("Importing catalog feed from {SourceUrl}", safeSourceUrl);
 
-        var feedJson = await http.GetStringAsync(request.SourceUrl);
+        string feedJson;
+        try
+        {
+            feedJson = await http.GetStringAsync(request.SourceUrl);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            return TypedResults.BadRequest<ProblemDetails>(new()
+            {
+                Detail = "SourceUrl could not be fetched."
+            });
+        }
         var items = JsonSerializer.Deserialize<List<CatalogImportItem>>(feedJson, new JsonSerializerOptions
         {
             PropertyNameCaseInsensitive = true
@@ -517,7 +534,26 @@ public static class CatalogApi
             {
                 // File name already validated at the top of the loop.
                 var destination = Path.GetFullPath(Path.Combine(fullPicsDir, imported.PictureFileName!));
-                var bytes = await http.GetByteArrayAsync(imported.PictureUrl);
+                if (!SafeOutboundHttp.IsAllowedUrl(imported.PictureUrl))
+                {
+                    return TypedResults.BadRequest<ProblemDetails>(new()
+                    {
+                        Detail = "One or more picture URLs are invalid."
+                    });
+                }
+
+                byte[] bytes;
+                try
+                {
+                    bytes = await http.GetByteArrayAsync(imported.PictureUrl);
+                }
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+                {
+                    return TypedResults.BadRequest<ProblemDetails>(new()
+                    {
+                        Detail = "A picture could not be fetched."
+                    });
+                }
                 await File.WriteAllBytesAsync(destination, bytes);
                 picturesDownloaded++;
             }
